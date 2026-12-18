@@ -1,0 +1,375 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>母指円運動 3D計測プロトタイプ (MediaPipe Hands)</title>
+  <style>
+    * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body { margin: 0; padding: 12px; background: #f4f6f9; color: #1e293b; }
+    .container { max-width: 960px; margin: 0 auto; }
+    h1 { font-size: 1.2rem; margin: 0 0 12px; color: #0f172a; text-align: center; }
+    .card { background: #fff; border-radius: 12px; padding: 14px; margin-bottom: 12px; box-shadow: 0 2px 6px rgba(0,0,0,0.06); }
+    .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; }
+    label { display: block; font-size: 0.8rem; font-weight: 600; color: #475569; margin-bottom: 4px; }
+    input, select { width: 100%; padding: 8px 10px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 1rem; background: #fff; }
+    .video-wrapper { position: relative; width: 100%; aspect-ratio: 4 / 3; background: #000; border-radius: 10px; overflow: hidden; }
+    video, canvas { position: absolute; top: 0; left: 0; width: 100%; height: 100%; object-fit: cover; }
+    .status-badge {
+      position: absolute; top: 10px; left: 10px; padding: 6px 12px; border-radius: 20px;
+      font-size: 0.85rem; font-weight: 700; color: #fff; background: rgba(15,23,42,0.7); z-index: 10;
+    }
+    .status-badge.recording { background: #dc2626; animation: pulse 1.2s infinite; }
+    @keyframes pulse { 0% { opacity: 1; } 50% { opacity: 0.6; } 100% { opacity: 1; } }
+    .btn-row { display: flex; gap: 10px; margin-top: 12px; flex-wrap: wrap; }
+    button {
+      flex: 1; min-width: 140px; padding: 12px; border: none; border-radius: 10px;
+      font-size: 1rem; font-weight: 700; cursor: pointer; transition: opacity 0.2s;
+    }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    #btnCamera { background: #2563eb; color: #fff; }
+    #btnStart { background: #16a34a; color: #fff; }
+    #btnStop { background: #dc2626; color: #fff; }
+    .results-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
+    .metric { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 10px; text-align: center; }
+    .metric .label { font-size: 0.75rem; color: #64748b; }
+    .metric .value { font-size: 1.25rem; font-weight: 700; color: #0f172a; margin-top: 2px; }
+    .note { font-size: 0.78rem; color: #64748b; margin-top: 8px; line-height: 1.4; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>母指円運動 3D計測アプリ（試作版）</h1>
+
+    <div class="card">
+      <div class="form-grid">
+        <div>
+          <label for="subjectId">被験者ID / 名前</label>
+          <input type="text" id="subjectId" placeholder="例: Sato01" value="Sub01">
+        </div>
+        <div>
+          <label for="handSide">計測側（左右）</label>
+          <select id="handSide">
+            <option value="R">右 (Right)</option>
+            <option value="L">左 (Left)</option>
+          </select>
+        </div>
+        <div>
+          <label for="trialNum">試行番号</label>
+          <select id="trialNum">
+            <option value="Trial1">Trial 1</option>
+            <option value="Trial2">Trial 2</option>
+            <option value="Trial3">Trial 3</option>
+          </select>
+        </div>
+        <div>
+          <label for="facingMode">カメラ</label>
+          <select id="facingMode">
+            <option value="environment">背面カメラ（外向き）</option>
+            <option value="user">前面カメラ（内向き）</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="btn-row">
+        <button id="btnCamera">1. カメラ起動</button>
+        <button id="btnStart" disabled>2. 計測スタート</button>
+        <button id="btnStop" disabled>3. 終了・解析＆CSV保存</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="video-wrapper">
+        <video id="webcam" autoplay playsinline muted></video>
+        <canvas id="overlay"></canvas>
+        <div id="statusBadge" class="status-badge">モデル読込中...</div>
+      </div>
+      <div class="note">
+        抽出ランドマーク: <b>0 (WRIST), 1 (CMC), 2 (MCP), 3 (IP), 4 (TIP), 5 (INDEX_MCP), 17 (PINKY_MCP)</b> の7点のみ。<br>
+        「終了」を押すと 0-5-17 基準平面へ変換した上での周径・面積・円形度・MP/IP角度を表示し、生データCSVを自動保存します。
+      </div>
+    </div>
+
+    <div class="card" id="resultsCard" style="display:none;">
+      <h2 style="font-size:1rem; margin:0 0 10px;">算出結果（0-5-17 基準平面・外周包絡線ベース）</h2>
+      <div class="results-grid">
+        <div class="metric"><div class="label">取得フレーム数</div><div class="value" id="resFrames">-</div></div>
+        <div class="metric"><div class="label">外周 周径 (mm)</div><div class="value" id="resPerim">-</div></div>
+        <div class="metric"><div class="label">外周 面積 (mm²)</div><div class="value" id="resArea">-</div></div>
+        <div class="metric"><div class="label">円形度 (0〜1)</div><div class="value" id="resCirc">-</div></div>
+        <div class="metric"><div class="label">MP屈曲 最小/最大 (°)</div><div class="value" id="resMP">-</div></div>
+        <div class="metric"><div class="label">IP屈曲 最小/最大 (°)</div><div class="value" id="resIP">-</div></div>
+        <div class="metric"><div class="label">最大掌側高さ Z' (mm)</div><div class="value" id="resMaxZ">-</div></div>
+      </div>
+      <div class="note">※外周は0-5-17平面上の2D凸包（Convex Hull）から簡易算出しています。精密なスムージング・外れ値除外は保存したCSVを使ってRで再解析してください。</div>
+    </div>
+  </div>
+
+  <script type="module">
+    import { FilesetResolver, HandLandmarker } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+
+    const TARGET_INDICES = [0, 1, 2, 3, 4, 5, 17];
+    const TARGET_NAMES = {
+      0: "WRIST", 1: "THUMB_CMC", 2: "THUMB_MCP",
+      3: "THUMB_IP", 4: "THUMB_TIP", 5: "INDEX_MCP", 17: "PINKY_MCP"
+    };
+    const CONNECTIONS = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,17],[17,0]];
+
+    const video = document.getElementById("webcam");
+    const canvas = document.getElementById("overlay");
+    const ctx = canvas.getContext("2d");
+    const statusBadge = document.getElementById("statusBadge");
+    const btnCamera = document.getElementById("btnCamera");
+    const btnStart = document.getElementById("btnStart");
+    const btnStop = document.getElementById("btnStop");
+
+    let handLandmarker = null;
+    let isCameraOn = false;
+    let isRecording = false;
+    let lastVideoTime = -1;
+    let recordStartTime = 0;
+    let frameIndex = 0;
+    let recordedRows = [];
+    let recordedFramesRaw = [];
+    let currentStream = null;
+
+    // 1. MediaPipe 初期化
+    async function initModel() {
+      try {
+        const vision = await FilesetResolver.forVisionTasks(
+          "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
+        );
+        handLandmarker = await HandLandmarker.createFromOptions(vision, {
+          baseOptions: {
+            modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+            delegate: "GPU"
+          },
+          runningMode: "VIDEO",
+          numHands: 1
+        });
+        statusBadge.textContent = "準備完了（カメラを起動してください）";
+      } catch (err) {
+        statusBadge.textContent = "モデル読込エラー: " + err.message;
+      }
+    }
+    initModel();
+
+    // 2. カメラ起動
+    btnCamera.addEventListener("click", async () => {
+      if (currentStream) {
+        currentStream.getTracks().forEach(t => t.stop());
+      }
+      const facing = document.getElementById("facingMode").value;
+      try {
+        currentStream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: facing, width: { ideal: 640 }, height: { ideal: 480 } },
+          audio: false
+        });
+        video.srcObject = currentStream;
+        video.onloadeddata = () => {
+          isCameraOn = true;
+          btnStart.disabled = false;
+          statusBadge.textContent = "待機中（スタートを押してください）";
+          predictLoop();
+        };
+      } catch (err) {
+        alert("カメラを起動できませんでした: " + err.message);
+      }
+    });
+
+    // 3. 計測スタート / 終了
+    btnStart.addEventListener("click", () => {
+      recordedRows = [];
+      recordedFramesRaw = [];
+      frameIndex = 0;
+      recordStartTime = performance.now();
+      isRecording = true;
+      btnStart.disabled = true;
+      btnStop.disabled = false;
+      statusBadge.classList.add("recording");
+      statusBadge.textContent = "● 計測中... (0フレーム)";
+      document.getElementById("resultsCard").style.display = "none";
+    });
+
+    btnStop.addEventListener("click", () => {
+      isRecording = false;
+      btnStart.disabled = false;
+      btnStop.disabled = true;
+      statusBadge.classList.remove("recording");
+      statusBadge.textContent = "解析・保存完了";
+
+      if (recordedFramesRaw.length === 0) {
+        alert("手が検出されたフレームがありませんでした。");
+        return;
+      }
+      computeAndShowMetrics(recordedFramesRaw);
+      downloadCSV();
+    });
+
+    // 4. 検出ループ
+    function predictLoop() {
+      if (!isCameraOn) return;
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+      if (handLandmarker && video.currentTime !== lastVideoTime) {
+        lastVideoTime = video.currentTime;
+        const startTimeMs = performance.now();
+        const results = handLandmarker.detectForVideo(video, startTimeMs);
+
+        if (results.landmarks && results.landmarks.length > 0) {
+          drawSubset(results.landmarks[0]);
+
+          if (isRecording && results.worldLandmarks && results.worldLandmarks.length > 0) {
+            const w = results.worldLandmarks[0];
+            const handedness = results.handedness?.[0]?.[0]?.categoryName || "Unknown";
+            const tSec = ((performance.now() - recordStartTime) / 1000).toFixed(4);
+
+            const row = [frameIndex, tSec, handedness];
+            const frameObj = { handedness };
+            for (const i of TARGET_INDICES) {
+              row.push(w[i].x, w[i].y, w[i].z);
+              frameObj[i] = { x: w[i].x, y: w[i].y, z: w[i].z };
+            }
+            recordedRows.push(row.join(","));
+            recordedFramesRaw.push(frameObj);
+            frameIndex++;
+            statusBadge.textContent = `● 計測中... (${frameIndex}フレーム)`;
+          }
+        }
+      }
+      requestAnimationFrame(predictLoop);
+    }
+
+    // 7点のみ描画
+    function drawSubset(lms) {
+      ctx.strokeStyle = "#38bdf8";
+      ctx.lineWidth = 3;
+      for (const [a, b] of CONNECTIONS) {
+        ctx.beginPath();
+        ctx.moveTo(lms[a].x * canvas.width, lms[a].y * canvas.height);
+        ctx.lineTo(lms[b].x * canvas.width, lms[b].y * canvas.height);
+        ctx.stroke();
+      }
+      ctx.fillStyle = "#f43f5e";
+      for (const i of TARGET_INDICES) {
+        ctx.beginPath();
+        ctx.arc(lms[i].x * canvas.width, lms[i].y * canvas.height, 6, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // ベクトル演算ユーティリティ
+    const sub = (a, b) => ({ x: a.x - b.x, y: a.y - b.y, z: a.z - b.z });
+    const add = (a, b) => ({ x: a.x + b.x, y: a.y + b.y, z: a.z + b.z });
+    const dot = (a, b) => a.x * b.x + a.y * b.y + a.z * b.z;
+    const cross = (a, b) => ({
+      x: a.y * b.z - a.z * b.y,
+      y: a.z * b.x - a.x * b.z,
+      z: a.x * b.y - a.y * b.x
+    });
+    const norm = v => Math.sqrt(dot(v, v)) || 1e-9;
+    const normalize = v => { const n = norm(v); return { x: v.x / n, y: v.y / n, z: v.z / n }; };
+    const angleDeg = (v1, v2) => {
+      const c = Math.max(-1, Math.min(1, dot(v1, v2) / (norm(v1) * norm(v2))));
+      return Math.acos(c) * (180 / Math.PI);
+    };
+
+    // 2D 凸包 (Monotone Chain)
+    function convexHull2D(pts) {
+      if (pts.length <= 2) return pts;
+      const sorted = pts.slice().sort((a, b) => a.x === b.x ? a.y - b.y : a.x - b.x);
+      const cp = (o, a, b) => (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+      const lower = [];
+      for (const p of sorted) {
+        while (lower.length >= 2 && cp(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) lower.pop();
+        lower.push(p);
+      }
+      const upper = [];
+      for (let i = sorted.length - 1; i >= 0; i--) {
+        const p = sorted[i];
+        while (upper.length >= 2 && cp(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) upper.pop();
+        upper.push(p);
+      }
+      upper.pop(); lower.pop();
+      return lower.concat(upper);
+    }
+
+    // 5. 0-5-17基準平面への変換＆指標算出
+    function computeAndShowMetrics(frames) {
+      const tip2D = [];
+      const mpAngles = [];
+      const ipAngles = [];
+      let maxZ = -Infinity;
+      const side = document.getElementById("handSide").value;
+
+      for (const f of frames) {
+        const p0 = f[0], p1 = f[1], p2 = f[2], p3 = f[3], p4 = f[4], p5 = f[5], p17 = f[17];
+        const vIdx = sub(p5, p0);
+        const vPnk = sub(p17, p0);
+        const yAxis = normalize(add(vIdx, vPnk));
+        let zAxis = normalize(cross(vIdx, vPnk));
+        if (side === "L") zAxis = { x: -zAxis.x, y: -zAxis.y, z: -zAxis.z };
+        const xAxis = normalize(cross(yAxis, zAxis));
+
+        const relTip = sub(p4, p0);
+        const xp = dot(relTip, xAxis) * 1000; // mm換算
+        const yp = dot(relTip, yAxis) * 1000;
+        const zp = dot(relTip, zAxis) * 1000;
+        tip2D.push({ x: xp, y: yp });
+        if (zp > maxZ) maxZ = zp;
+
+        // MP・IP関節角（3Dベクトル内積）
+        mpAngles.push(angleDeg(sub(p2, p1), sub(p3, p2)));
+        ipAngles.push(angleDeg(sub(p3, p2), sub(p4, p3)));
+      }
+
+      const hull = convexHull2D(tip2D);
+      let perim = 0, area = 0;
+      for (let i = 0; i < hull.length; i++) {
+        const a = hull[i], b = hull[(i + 1) % hull.length];
+        perim += Math.hypot(b.x - a.x, b.y - a.y);
+        area += (a.x * b.y - b.x * a.y) * 0.5;
+      }
+      area = Math.abs(area);
+      const circ = perim > 0 ? (4 * Math.PI * area) / (perim * perim) : 0;
+
+      document.getElementById("resFrames").textContent = frames.length;
+      document.getElementById("resPerim").textContent = perim.toFixed(1);
+      document.getElementById("resArea").textContent = area.toFixed(1);
+      document.getElementById("resCirc").textContent = circ.toFixed(3);
+      document.getElementById("resMP").textContent = `${Math.min(...mpAngles).toFixed(1)} / ${Math.max(...mpAngles).toFixed(1)}`;
+      document.getElementById("resIP").textContent = `${Math.min(...ipAngles).toFixed(1)} / ${Math.max(...ipAngles).toFixed(1)}`;
+      document.getElementById("resMaxZ").textContent = maxZ.toFixed(1);
+      document.getElementById("resultsCard").style.display = "block";
+    }
+
+    // 6. CSV自動保存
+    function downloadCSV() {
+      const subId = (document.getElementById("subjectId").value || "Sub").replace(/[^a-zA-Z0-9_-]/g, "");
+      const side = document.getElementById("handSide").value;
+      const trial = document.getElementById("trialNum").value;
+      const d = new Date();
+      const dateStr = `${d.getFullYear()}${String(d.getMonth()+1).padStart(2,'0')}${String(d.getDate()).padStart(2,'0')}`;
+      const filename = `${dateStr}_${subId}_${side}_${trial}.csv`;
+
+      const header = ["frame", "time_sec", "handedness"];
+      for (const i of TARGET_INDICES) {
+        const name = TARGET_NAMES[i];
+        header.push(`${name}_x`, `${name}_y`, `${name}_z`);
+      }
+      const csvContent = header.join(",") + "\n" + recordedRows.join("\n");
+      const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    }
+  </script>
+</body>
+</html>
