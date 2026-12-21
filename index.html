@@ -3,6 +3,9 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="母指計測">
   <title>母指円運動 3D計測プロトタイプ (MediaPipe Hands)</title>
   <style>
     * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
@@ -31,6 +34,7 @@
     #btnStart { background: #16a34a; color: #fff; }
     #btnStop { background: #dc2626; color: #fff; }
     #btnCancel { background: #64748b; color: #fff; }
+    #btnManualSave { background: #0284c7; color: #fff; margin-top: 10px; width: 100%; }
     .results-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
     .metric { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 10px; text-align: center; }
     .metric .label { font-size: 0.75rem; color: #64748b; }
@@ -124,7 +128,8 @@
       </div>
       <div class="note">
         抽出ランドマーク: <b>0 (WRIST), 1 (CMC), 2 (MCP), 3 (IP), 4 (TIP), 5 (INDEX_MCP), 17 (PINKY_MCP)</b> の7点のみ。<br>
-        「終了」を押すと 0-5-17 基準平面へ変換した上での周径・面積・円形度・MP/IP角度を表示し、入力情報（日付・名前・距離・手掌幅・年齢・性別・利き手）を含む生データCSVを自動保存します。
+        「終了」を押すと解析結果を表示し、iPadでは共有メニュー（「ファイルに保存」「AirDrop」など）が開きます。<br>
+        ※次のトライアルへ進む際は、カメラ起動を押し直さずにそのまま「2. 計測スタート」を押してください（押し直しても正常に動作します）。
       </div>
     </div>
 
@@ -139,6 +144,7 @@
         <div class="metric"><div class="label">IP屈曲 最小/最大 (°)</div><div class="value" id="resIP">-</div></div>
         <div class="metric"><div class="label">最大掌側高さ Z' (mm)</div><div class="value" id="resMaxZ">-</div></div>
       </div>
+      <button id="btnManualSave" style="display:none;">CSVを再保存・共有する</button>
       <div class="note">※外周は0-5-17平面上の2D凸包（Convex Hull）から簡易算出しています。精密なスムージング・外れ値除外は保存したCSVを使ってRで再解析してください。</div>
     </div>
   </div>
@@ -161,6 +167,7 @@
     const btnStart = document.getElementById("btnStart");
     const btnStop = document.getElementById("btnStop");
     const btnCancel = document.getElementById("btnCancel");
+    const btnManualSave = document.getElementById("btnManualSave");
 
     // 計測日付に今日の日付を自動セット（ローカルタイム）
     const now = new Date();
@@ -171,6 +178,8 @@
     let isCameraOn = false;
     let isRecording = false;
     let lastVideoTime = -1;
+    let lastDetectMs = 0;   // MediaPipeのタイムスタンプ逆行防止用
+    let animId = null;      // predictLoopの二重起動防止用
     let recordStartTime = 0;
     let frameIndex = 0;
     let recordedRows = [];
@@ -198,11 +207,19 @@
     }
     initModel();
 
-    // 2. カメラ起動
+    // 2. カメラ起動（再起動時もループと時刻を安全にリセット）
     btnCamera.addEventListener("click", async () => {
+      if (animId !== null) {
+        cancelAnimationFrame(animId);
+        animId = null;
+      }
       if (currentStream) {
         currentStream.getTracks().forEach(t => t.stop());
+        currentStream = null;
       }
+      isCameraOn = false;
+      lastVideoTime = -1;
+
       const facing = document.getElementById("facingMode").value;
       try {
         currentStream = await navigator.mediaDevices.getUserMedia({
@@ -231,25 +248,31 @@
       btnStart.disabled = true;
       btnStop.disabled = false;
       btnCancel.disabled = false;
+      btnManualSave.style.display = "none";
       statusBadge.classList.add("recording");
       statusBadge.textContent = "● 計測中... (0フレーム)";
       document.getElementById("resultsCard").style.display = "none";
     });
 
-    btnStop.addEventListener("click", () => {
+    btnStop.addEventListener("click", async () => {
       isRecording = false;
       btnStart.disabled = false;
       btnStop.disabled = true;
       btnCancel.disabled = true;
       statusBadge.classList.remove("recording");
-      statusBadge.textContent = "解析・保存完了";
+      statusBadge.textContent = "解析完了";
 
       if (recordedFramesRaw.length === 0) {
         alert("手が検出されたフレームがありませんでした。");
         return;
       }
       computeAndShowMetrics(recordedFramesRaw);
-      downloadCSV();
+      btnManualSave.style.display = "block";
+      await downloadCSV();
+    });
+
+    btnManualSave.addEventListener("click", async () => {
+      await downloadCSV();
     });
 
     btnCancel.addEventListener("click", () => {
@@ -261,6 +284,7 @@
       btnStart.disabled = false;
       btnStop.disabled = true;
       btnCancel.disabled = true;
+      btnManualSave.style.display = "none";
       statusBadge.classList.remove("recording");
       statusBadge.textContent = "中止しました（そのまま再計測できます）";
       document.getElementById("resultsCard").style.display = "none";
@@ -269,37 +293,41 @@
     // 4. 検出ループ
     function predictLoop() {
       if (!isCameraOn) return;
-      canvas.width = video.videoWidth;
-      canvas.height = video.videoHeight;
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      if (video.videoWidth > 0 && video.videoHeight > 0) {
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-      if (handLandmarker && video.currentTime !== lastVideoTime) {
-        lastVideoTime = video.currentTime;
-        const startTimeMs = performance.now();
-        const results = handLandmarker.detectForVideo(video, startTimeMs);
+        if (handLandmarker && video.currentTime !== lastVideoTime) {
+          lastVideoTime = video.currentTime;
+          const nowMs = Math.max(performance.now(), lastDetectMs + 1);
+          lastDetectMs = nowMs;
 
-        if (results.landmarks && results.landmarks.length > 0) {
-          drawSubset(results.landmarks[0]);
+          const results = handLandmarker.detectForVideo(video, nowMs);
 
-          if (isRecording && results.worldLandmarks && results.worldLandmarks.length > 0) {
-            const w = results.worldLandmarks[0];
-            const handedness = results.handedness?.[0]?.[0]?.categoryName || "Unknown";
-            const tSec = ((performance.now() - recordStartTime) / 1000).toFixed(4);
+          if (results.landmarks && results.landmarks.length > 0) {
+            drawSubset(results.landmarks[0]);
 
-            const row = [frameIndex, tSec, handedness];
-            const frameObj = { handedness };
-            for (const i of TARGET_INDICES) {
-              row.push(w[i].x, w[i].y, w[i].z);
-              frameObj[i] = { x: w[i].x, y: w[i].y, z: w[i].z };
+            if (isRecording && results.worldLandmarks && results.worldLandmarks.length > 0) {
+              const w = results.worldLandmarks[0];
+              const handedness = results.handedness?.[0]?.[0]?.categoryName || "Unknown";
+              const tSec = ((performance.now() - recordStartTime) / 1000).toFixed(4);
+
+              const row = [frameIndex, tSec, handedness];
+              const frameObj = { handedness };
+              for (const i of TARGET_INDICES) {
+                row.push(w[i].x, w[i].y, w[i].z);
+                frameObj[i] = { x: w[i].x, y: w[i].y, z: w[i].z };
+              }
+              recordedRows.push(row);
+              recordedFramesRaw.push(frameObj);
+              frameIndex++;
+              statusBadge.textContent = `● 計測中... (${frameIndex}フレーム)`;
             }
-            recordedRows.push(row);
-            recordedFramesRaw.push(frameObj);
-            frameIndex++;
-            statusBadge.textContent = `● 計測中... (${frameIndex}フレーム)`;
           }
         }
       }
-      requestAnimationFrame(predictLoop);
+      animId = requestAnimationFrame(predictLoop);
     }
 
     // 7点のみ描画
@@ -405,10 +433,9 @@
       document.getElementById("resultsCard").style.display = "block";
     }
 
-    // 6. CSV自動保存
-    function downloadCSV() {
+    // 6. CSV保存（iPad共有シート対応）
+    async function downloadCSV() {
       const measureDate = document.getElementById("measureDate").value || todayIso;
-      // 日本語も残しつつ、ファイル名に使えない記号とスペースだけ除去
       const rawName = (document.getElementById("subjectId").value || "未入力").trim();
       const safeName = rawName.replace(/[\\/:*?"<>|\s]/g, "");
       const side = document.getElementById("handSide").value;
@@ -420,7 +447,6 @@
       const dominantHand = document.getElementById("dominantHand").value || "";
 
       const dateStr = measureDate.replace(/-/g, "");
-      // ファイル名：対象者の名前_計測日付.csv（例：佐藤太郎_20261221.csv）
       const filename = `${safeName}_${dateStr}.csv`;
 
       const header = ["measure_date", "subject_name", "hand_side", "trial", "frame", "time_sec", "handedness"];
@@ -435,6 +461,17 @@
 
       const csvContent = header.join(",") + "\n" + csvRows.join("\n");
       const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
+      const file = new File([blob], filename, { type: "text/csv" });
+
+      if (navigator.canShare && navigator.canShare({ files: [file] })) {
+        try {
+          await navigator.share({ files: [file], title: filename });
+          return;
+        } catch (err) {
+          if (err.name === "AbortError") return;
+        }
+      }
+
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
