@@ -6,7 +6,7 @@
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <meta name="apple-mobile-web-app-title" content="母指計測">
-  <title>母指円運動 3D計測プロトタイプ (MediaPipe Hands)</title>
+  <title>母指円運動 3D計測アプリ (MediaPipe Hands)</title>
   <style>
     * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
     body { margin: 0; padding: 12px; background: #f4f6f9; color: #1e293b; }
@@ -44,13 +44,21 @@
 </head>
 <body>
   <div class="container">
-    <h1>母指円運動 3D計測アプリ（試作版）</h1>
+    <h1>母指円運動 3D計測アプリ</h1>
 
     <div class="card">
       <div class="form-grid">
         <div>
           <label for="measureDate">計測日付</label>
           <input type="date" id="measureDate">
+        </div>
+        <div>
+          <label for="diseaseGroup">疾患群（グループ）</label>
+          <select id="diseaseGroup">
+            <option value="健常者">健常者</option>
+            <option value="手根管症候群">手根管症候群</option>
+            <option value="母指CM関節症">母指CM関節症</option>
+          </select>
         </div>
         <div>
           <label for="subjectId">対象者の名前 / ID</label>
@@ -79,7 +87,6 @@
           </select>
         </div>
 
-        <!-- 追加項目：対象物距離・手掌幅・年齢・性別・利き手 -->
         <div>
           <label for="cameraDistanceCm">対象物との距離 (cm)</label>
           <input type="number" id="cameraDistanceCm" step="0.1" value="40" placeholder="例: 40">
@@ -128,7 +135,7 @@
       </div>
       <div class="note">
         抽出ランドマーク: <b>0 (WRIST), 1 (CMC), 2 (MCP), 3 (IP), 4 (TIP), 5 (INDEX_MCP), 17 (PINKY_MCP)</b> の7点のみ。<br>
-        「終了」を押すと解析結果を表示し、iPadでは共有メニュー（「ファイルに保存」「AirDrop」など）が開きます。<br>
+        「終了」を押すと解析結果を表示し、iPadでは共有メニュー（「ファイルに保存」「AirDrop」など）からCSVのみを保存できます。<br>
         ※次のトライアルへ進む際は、カメラ起動を押し直さずにそのまま「2. 計測スタート」を押してください（押し直しても正常に動作します）。
       </div>
     </div>
@@ -260,227 +267,4 @@
       btnStop.disabled = true;
       btnCancel.disabled = true;
       statusBadge.classList.remove("recording");
-      statusBadge.textContent = "解析完了";
-
-      if (recordedFramesRaw.length === 0) {
-        alert("手が検出されたフレームがありませんでした。");
-        return;
-      }
-      computeAndShowMetrics(recordedFramesRaw);
-      btnManualSave.style.display = "block";
-      await downloadCSV();
-    });
-
-    btnManualSave.addEventListener("click", async () => {
-      await downloadCSV();
-    });
-
-    btnCancel.addEventListener("click", () => {
-      if (!confirm("この計測データを保存せずに破棄しますか？")) return;
-      isRecording = false;
-      recordedRows = [];
-      recordedFramesRaw = [];
-      frameIndex = 0;
-      btnStart.disabled = false;
-      btnStop.disabled = true;
-      btnCancel.disabled = true;
-      btnManualSave.style.display = "none";
-      statusBadge.classList.remove("recording");
-      statusBadge.textContent = "中止しました（そのまま再計測できます）";
-      document.getElementById("resultsCard").style.display = "none";
-    });
-
-    // 4. 検出ループ
-    function predictLoop() {
-      if (!isCameraOn) return;
-      if (video.videoWidth > 0 && video.videoHeight > 0) {
-        canvas.width = video.videoWidth;
-        canvas.height = video.videoHeight;
-        ctx.clearRect(0, 0, canvas.width, canvas.height);
-
-        if (handLandmarker && video.currentTime !== lastVideoTime) {
-          lastVideoTime = video.currentTime;
-          const nowMs = Math.max(performance.now(), lastDetectMs + 1);
-          lastDetectMs = nowMs;
-
-          const results = handLandmarker.detectForVideo(video, nowMs);
-
-          if (results.landmarks && results.landmarks.length > 0) {
-            drawSubset(results.landmarks[0]);
-
-            if (isRecording && results.worldLandmarks && results.worldLandmarks.length > 0) {
-              const w = results.worldLandmarks[0];
-              const handedness = results.handedness?.[0]?.[0]?.categoryName || "Unknown";
-              const tSec = ((performance.now() - recordStartTime) / 1000).toFixed(4);
-
-              const row = [frameIndex, tSec, handedness];
-              const frameObj = { handedness };
-              for (const i of TARGET_INDICES) {
-                row.push(w[i].x, w[i].y, w[i].z);
-                frameObj[i] = { x: w[i].x, y: w[i].y, z: w[i].z };
-              }
-              recordedRows.push(row);
-              recordedFramesRaw.push(frameObj);
-              frameIndex++;
-              statusBadge.textContent = `● 計測中... (${frameIndex}フレーム)`;
-            }
-          }
-        }
-      }
-      animId = requestAnimationFrame(predictLoop);
-    }
-
-    // 7点のみ描画
-    function drawSubset(lms) {
-      ctx.strokeStyle = "#38bdf8";
-      ctx.lineWidth = 3;
-      for (const [a, b] of CONNECTIONS) {
-        ctx.beginPath();
-        ctx.moveTo(lms[a].x * canvas.width, lms[a].y * canvas.height);
-        ctx.lineTo(lms[b].x * canvas.width, lms[b].y * canvas.height);
-        ctx.stroke();
-      }
-      ctx.fillStyle = "#f43f5e";
-      for (const i of TARGET_INDICES) {
-        ctx.beginPath();
-        ctx.arc(lms[i].x * canvas.width, lms[i].y * canvas.height, 6, 0, Math.PI * 2);
-        ctx.fill();
-      }
-    }
-
-    // ベクトル演算ユーティリティ
-    const sub = (a, b) => ({ x: a.x - b.x, y: a.y - b.y, z: a.z - b.z });
-    const add = (a, b) => ({ x: a.x + b.x, y: a.y + b.y, z: a.z + b.z });
-    const dot = (a, b) => a.x * b.x + a.y * b.y + a.z * b.z;
-    const cross = (a, b) => ({
-      x: a.y * b.z - a.z * b.y,
-      y: a.z * b.x - a.x * b.z,
-      z: a.x * b.y - a.y * b.x
-    });
-    const norm = v => Math.sqrt(dot(v, v)) || 1e-9;
-    const normalize = v => { const n = norm(v); return { x: v.x / n, y: v.y / n, z: v.z / n }; };
-    const angleDeg = (v1, v2) => {
-      const c = Math.max(-1, Math.min(1, dot(v1, v2) / (norm(v1) * norm(v2))));
-      return Math.acos(c) * (180 / Math.PI);
-    };
-
-    // 2D 凸包 (Monotone Chain)
-    function convexHull2D(pts) {
-      if (pts.length <= 2) return pts;
-      const sorted = pts.slice().sort((a, b) => a.x === b.x ? a.y - b.y : a.x - b.x);
-      const cp = (o, a, b) => (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
-      const lower = [];
-      for (const p of sorted) {
-        while (lower.length >= 2 && cp(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) lower.pop();
-        lower.push(p);
-      }
-      const upper = [];
-      for (let i = sorted.length - 1; i >= 0; i--) {
-        const p = sorted[i];
-        while (upper.length >= 2 && cp(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) upper.pop();
-        upper.push(p);
-      }
-      upper.pop(); lower.pop();
-      return lower.concat(upper);
-    }
-
-    // 5. 0-5-17基準平面への変換＆指標算出
-    function computeAndShowMetrics(frames) {
-      const tip2D = [];
-      const mpAngles = [];
-      const ipAngles = [];
-      let maxZ = -Infinity;
-      const side = document.getElementById("handSide").value;
-
-      for (const f of frames) {
-        const p0 = f[0], p1 = f[1], p2 = f[2], p3 = f[3], p4 = f[4], p5 = f[5], p17 = f[17];
-        const vIdx = sub(p5, p0);
-        const vPnk = sub(p17, p0);
-        const yAxis = normalize(add(vIdx, vPnk));
-        let zAxis = normalize(cross(vIdx, vPnk));
-        if (side === "L") zAxis = { x: -zAxis.x, y: -zAxis.y, z: -zAxis.z };
-        const xAxis = normalize(cross(yAxis, zAxis));
-
-        const relTip = sub(p4, p0);
-        const xp = dot(relTip, xAxis) * 1000; // mm換算
-        const yp = dot(relTip, yAxis) * 1000;
-        const zp = dot(relTip, zAxis) * 1000;
-        tip2D.push({ x: xp, y: yp });
-        if (zp > maxZ) maxZ = zp;
-
-        // MP・IP関節角（3Dベクトル内積）
-        mpAngles.push(angleDeg(sub(p2, p1), sub(p3, p2)));
-        ipAngles.push(angleDeg(sub(p3, p2), sub(p4, p3)));
-      }
-
-      const hull = convexHull2D(tip2D);
-      let perim = 0, area = 0;
-      for (let i = 0; i < hull.length; i++) {
-        const a = hull[i], b = hull[(i + 1) % hull.length];
-        perim += Math.hypot(b.x - a.x, b.y - a.y);
-        area += (a.x * b.y - b.y * a.x) * 0.5;
-      }
-      area = Math.abs(area);
-      const circ = perim > 0 ? (4 * Math.PI * area) / (perim * perim) : 0;
-
-      document.getElementById("resFrames").textContent = frames.length;
-      document.getElementById("resPerim").textContent = perim.toFixed(1);
-      document.getElementById("resArea").textContent = area.toFixed(1);
-      document.getElementById("resCirc").textContent = circ.toFixed(3);
-      document.getElementById("resMP").textContent = `${Math.min(...mpAngles).toFixed(1)} / ${Math.max(...mpAngles).toFixed(1)}`;
-      document.getElementById("resIP").textContent = `${Math.min(...ipAngles).toFixed(1)} / ${Math.max(...ipAngles).toFixed(1)}`;
-      document.getElementById("resMaxZ").textContent = maxZ.toFixed(1);
-      document.getElementById("resultsCard").style.display = "block";
-    }
-
-    // 6. CSV保存（iPad共有シート対応）
-    async function downloadCSV() {
-      const measureDate = document.getElementById("measureDate").value || todayIso;
-      const rawName = (document.getElementById("subjectId").value || "未入力").trim();
-      const safeName = rawName.replace(/[\\/:*?"<>|\s]/g, "");
-      const side = document.getElementById("handSide").value;
-      const trial = document.getElementById("trialNum").value;
-      const cameraDistanceCm = document.getElementById("cameraDistanceCm").value || "";
-      const palmWidthMm = document.getElementById("palmWidthMm").value || "";
-      const age = document.getElementById("age").value || "";
-      const sex = document.getElementById("sex").value || "";
-      const dominantHand = document.getElementById("dominantHand").value || "";
-
-      const dateStr = measureDate.replace(/-/g, "");
-      const filename = `${safeName}_${dateStr}.csv`;
-
-      const header = ["measure_date", "subject_name", "hand_side", "trial", "frame", "time_sec", "handedness"];
-      for (const i of TARGET_INDICES) {
-        const name = TARGET_NAMES[i];
-        header.push(`${name}_x`, `${name}_y`, `${name}_z`);
-      }
-      header.push("camera_distance_cm", "palm_width_mm", "age", "sex", "dominant_hand");
-
-      const metaCols = [cameraDistanceCm, palmWidthMm, age, sex, dominantHand];
-      const csvRows = recordedRows.map(r => [measureDate, rawName, side, trial].concat(r, metaCols).join(","));
-
-      const csvContent = header.join(",") + "\n" + csvRows.join("\n");
-      const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
-      const file = new File([blob], filename, { type: "text/csv" });
-
-      if (navigator.canShare && navigator.canShare({ files: [file] })) {
-        try {
-          await navigator.share({ files: [file], title: filename });
-          return;
-        } catch (err) {
-          if (err.name === "AbortError") return;
-        }
-      }
-
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
-    }
-  </script>
-</body>
-</html>
+      statusBadge.textContent = "
